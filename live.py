@@ -33,6 +33,8 @@ STALL = 60.0
 # passes in a row agree on it (the "local agreement" approach used by streaming Whisper).
 WORD_STEP = 0.8
 WORD_WINDOW = 20.0
+# Unconfirmed audio longer than this is committed as it was last read (see word_step).
+WORD_STALL = 40.0
 PAUSE = 0.8
 SENTENCE_END = (".", "?", "!", "؟")
 
@@ -107,6 +109,11 @@ def step(track, lock, final):
         flag(segment["text"], segment["start"])
 
     track.done = done
+    drop_before(track, lock, done)
+
+
+def drop_before(track, lock, done):
+    """Forget the audio before `done`: it is transcribed, or it was silence."""
     with lock:
         cut = int((done - track.base) * RATE) * 2
         if cut > 0:
@@ -183,12 +190,15 @@ def emit_line(track, words):
 def word_step(track, lock, final):
     """Word-by-word: confirm words two passes agree on, show the rest as a draft."""
     with lock:
-        audio = np.frombuffer(bytes(track.pcm), dtype=np.int16).astype(np.float32) / 32768
         base = track.base
-    total = base + len(audio) / RATE
-    start = track.done
-    clip = audio[int((start - base) * RATE):]
-    length = len(clip) / RATE
+        total = base + len(track.pcm) / 2 / RATE
+        start = track.done
+        length = total - start
+        # This runs four times a second: only a pass that is due copies the audio.
+        if not final and (length < 1.0 or total - track.last_pass < WORD_STEP):
+            return
+        pending = bytes(track.pcm[int((start - base) * RATE) * 2:])
+    clip = np.frombuffer(pending, dtype=np.int16).astype(np.float32) / 32768
 
     if final:
         if length >= 0.5:
@@ -197,8 +207,6 @@ def word_step(track, lock, final):
                 emit_line(track, words)
         print(json.dumps({"draft": track.name, "fixed": "", "tentative": ""}), flush=True)
         track.done = total
-        return
-    if length < 1.0 or total - track.last_pass < WORD_STEP:
         return
     track.last_pass = total
 
@@ -224,20 +232,22 @@ def word_step(track, lock, final):
             break
     if cut is None and length > WORD_WINDOW and track.confirmed:
         cut = len(track.confirmed)
-    if cut:
-        emit_line(track, track.confirmed[:cut])
-        done = track.confirmed[cut - 1][2]
-        track.done = done
+    line = track.confirmed[:cut] if cut else None
+    if line is None and length > WORD_STALL and words:
+        # Two passes never agreed for this long (noise, people talking over each other): take the
+        # last reading as it is, or the clip, and every pass over it, would keep growing.
+        line = words
+    if line:
+        emit_line(track, line)
+        track.done = line[-1][2]
         track.hypothesis = []
         track.confirmed = []
-        with lock:
-            drop = int((done - track.base) * RATE) * 2
-            if drop > 0:
-                del track.pcm[:drop]
-                track.base += drop / 2 / RATE
+        drop_before(track, lock, track.done)
     elif not words and length > 4:
         track.done = total - 1.0  # silence: move on
         track.hypothesis = []
+        # A track that stays silent (a muted microphone) used to keep all of its audio.
+        drop_before(track, lock, track.done)
 
     fixed = " ".join(w[0] for w in track.confirmed)
     tentative = " ".join(w[0] for w in track.hypothesis[len(track.confirmed):])
